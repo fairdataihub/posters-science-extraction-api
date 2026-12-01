@@ -177,6 +177,7 @@ _SHEET_MAX_BYTES = 10 * 1024 * 1024
 _SHEET_MAX_REQUEST = _SHEET_MAX_BYTES + 1024 * 1024  # room for file_names and the form fields
 _MATCH_MAX_REQUEST = 32 * 1024 * 1024
 _MATCH_MAX_POSTERS = 5000
+_ORCID_MAX_REQUEST = 2 * 1024 * 1024
 
 
 def _limit_body(limit: int) -> None:
@@ -315,8 +316,9 @@ def orcid_lookup_route():
     an affiliation are not looked up. Stateless; calls the ORCID and ROR APIs.
     """
     print("[status] api: POST /orcid/lookup")
-    if (request.content_length or 0) > 2 * 1024 * 1024:
+    if (request.content_length or 0) > _ORCID_MAX_REQUEST:
         return jsonify({"error": "request is too large"}), 413
+    _limit_body(_ORCID_MAX_REQUEST)
     body = request.get_json(silent=True)
     people = body.get("people") if isinstance(body, dict) else None
     if not isinstance(people, list) or not all(isinstance(p, dict) for p in people):

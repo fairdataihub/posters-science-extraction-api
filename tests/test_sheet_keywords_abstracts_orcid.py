@@ -76,4 +76,25 @@ def test_sheet_people_get_orcids_once_each_and_only_with_an_affiliation():
     ]
     found = lookup_orcids(people, orcid_client=client, affiliation_resolver=lambda name: None)
     assert found == ["https://orcid.org/0000-0001-2345-6789", "", "https://orcid.org/0000-0001-2345-6789", ""]
-    assert [c[:2] for c in client.calls] == [("Ann", "Lee"), ("Bo", "Chen")]
+    # Each person once, with their own affiliations.
+    assert client.calls == [("Ann", "Lee", ("Lab A",)), ("Bo", "Chen", ("Lab B",))]
+
+
+def test_sheet_lookup_caps_affiliations_and_stops_at_the_deadline():
+    pytest.importorskip("poster2json.orcid")
+    from orcid_lookup import MAX_AFFILIATIONS, lookup_orcids
+
+    client = FakeOrcid({})
+    many = [f"Lab {i}" for i in range(MAX_AFFILIATIONS + 5)]
+    lookup_orcids([{"given_name": "Ann", "family_name": "Lee", "affiliations": many}],
+                  orcid_client=client, affiliation_resolver=lambda name: None)
+    assert client.calls == [("Ann", "Lee", tuple(many[:MAX_AFFILIATIONS]))]
+
+    client = FakeOrcid({("Bo", "Chen"): "0000-0001-2345-6789"})
+    people = [
+        {"given_name": "Ann", "family_name": "Lee", "affiliations": ["Lab A"]},
+        {"given_name": "Bo", "family_name": "Chen", "affiliations": ["Lab B"]},
+    ]
+    found = lookup_orcids(people, orcid_client=client, affiliation_resolver=lambda name: None,
+                          deadline_seconds=-1)
+    assert found == ["", ""] and client.calls == []
