@@ -135,6 +135,21 @@ _ALIAS_INDEX = {alias: fld for fld, aliases in ALIASES.items() for alias in alia
 # ---------------------------------------------------------------------------
 # Known templates (tier a). Add one entry per confirmed organizer format.
 # `headers` must all be present; extra columns (a file name column) are fine.
+#
+# Keys a template can have:
+#   id, name        Template id (FORMATS maps a choosable format to it) and
+#                   the name used in messages.
+#   headers         {column: field}, all required in the poster table.
+#   optional        {column: field}, mapped when present.
+#   files           {"excel": n, "text": n}: how many Excel and CSV/TSV files
+#                   the format may upload (0 refuses that type).
+#   main_file       CSV file name of the poster table, when the export can
+#                   come as several CSV files; it is then the required one.
+#   main_sheet      Workbook sheet name of the poster table.
+#   multi_file      True when only the files named here may be uploaded.
+#   tables          The export's other tables: [{name, file, headers,
+#                   optional}], checked by their columns.
+#   file_number     True when files named by submission number link directly.
 # ---------------------------------------------------------------------------
 
 TEMPLATES: list[dict] = [
@@ -157,6 +172,8 @@ TEMPLATES: list[dict] = [
             "X": "social",
             "Comment": "comment",
         },
+        # Curious gives its own Excel template only.
+        "files": {"excel": 1, "text": 0},
     },
     {
         # Basic submission download (one sheet) and the Submissions sheet of the
@@ -184,6 +201,24 @@ TEMPLATES: list[dict] = [
         # Poster files named by submission number (17.pdf, bosc_submission_17.pdf)
         # are the documented way to link files, so a number link needs no check.
         "file_number": True,
+        # The Excel download (the conference data workbook, sometimes with a
+        # separate authors copy) or up to four CSV files.
+        "files": {"excel": 2, "text": 4},
+        # The Conference data workbook, or its sheets as CSV files dropped
+        # together: submission.csv is this table, the rest are below.
+        "main_file": "submission.csv",
+        "main_sheet": "Submissions",
+        "multi_file": True,
+        "tables": [
+            {
+                "name": "Authors",
+                "file": "author.csv",
+                "headers": ["submission #", "first name", "last name", "affiliation"],
+                "optional": ["email", "country", "Web page", "person #", "corresponding?"],
+            },
+            {"name": "Submission topics", "file": "submission_topic.csv", "headers": ["submission #", "topic"]},
+            {"name": "Topics", "file": "topics.csv", "headers": ["topic", "header?"]},
+        ],
     },
 ]
 
@@ -193,17 +228,41 @@ TEMPLATES: list[dict] = [
 FORMATS: dict[str, str] = {"easychair": "easychair", "curious": "curious-2027"}
 
 
-# What each format may upload. EasyChair gives its Excel download (the
-# conference data workbook, sometimes with a separate authors copy) or up to
-# four CSV files (submission.csv, author.csv, submission_topic.csv,
-# topics.csv). Curious gives its own Excel template only.
+# File types a sheet can come as. What each format may upload is its
+# template's `files`.
 EXCEL_EXTENSIONS = (".xlsx", ".xlsm", ".xls")
 TEXT_EXTENSIONS = (".csv", ".tsv")
-FORMAT_FILE_LIMITS: dict[str, dict[str, int]] = {
-    "easychair": {"excel": 2, "text": 4},
-    "curious": {"excel": 1, "text": 0},
-}
 MAX_SHEET_FILES = 6
+
+
+def _template_for(fmt: str) -> dict:
+    return next(t for t in TEMPLATES if t["id"] == FORMATS[fmt])
+
+
+def _csv_file_names(tpl: dict) -> list[str]:
+    """The CSV files a template's export splits into, main table first."""
+    names = [tpl.get("main_file")] + [t.get("file") for t in tpl.get("tables", [])]
+    return [n for n in names if n]
+
+
+def _files_wording(tpl: dict) -> str:
+    """'one Excel file (.xlsx) ...' for a format's `files`, for messages."""
+    limits = tpl["files"]
+    parts = []
+    if limits["excel"]:
+        n = limits["excel"]
+        parts.append("one Excel file (.xlsx)" if n == 1 else f"up to {n} Excel files (.xlsx)")
+    if limits["text"]:
+        n = limits["text"]
+        csv = "one CSV file" if n == 1 else f"up to {n} CSV files"
+        names = _csv_file_names(tpl)
+        parts.append(f"{csv} ({', '.join(names)})" if names else csv)
+    wording = " or ".join(parts)
+    if not limits["text"]:
+        wording += ". CSV files are not accepted"
+    elif not limits["excel"]:
+        wording += ". Excel files are not accepted"
+    return wording
 
 
 def check_files(filenames: list[str], fmt: str | None) -> None:
@@ -212,49 +271,189 @@ def check_files(filenames: list[str], fmt: str | None) -> None:
         raise ValueError(f"Upload at most {MAX_SHEET_FILES} sheet files at once.")
     if not fmt:
         return
+    tpl = _template_for(fmt)
+    limits = tpl["files"]
     excel = sum(1 for n in filenames if n.lower().endswith(EXCEL_EXTENSIONS))
     text = sum(1 for n in filenames if n.lower().endswith(TEXT_EXTENSIONS))
-    limits = FORMAT_FILE_LIMITS[fmt]
-    if fmt == "curious":
-        if text or excel != 1 or len(filenames) != 1:
-            raise SheetFormatError(
-                "The Curious format takes one Excel file (.xlsx), the poster information template from Curious. "
-                "CSV files are not accepted.",
-                [],
-                None,
-            )
-        return
-    if excel > limits["excel"] or text > limits["text"]:
-        raise SheetFormatError(
-            f"The EasyChair format takes up to {limits['excel']} Excel files or up to {limits['text']} CSV files "
-            "(submission.csv, author.csv, submission_topic.csv, topics.csv).",
-            [],
-            None,
-        )
+    other = [n for n in filenames if not n.lower().endswith(EXCEL_EXTENSIONS + TEXT_EXTENSIONS)]
+    if other or excel > limits["excel"] or text > limits["text"]:
+        message = f"The {tpl['name']} takes {_files_wording(tpl)}."
+        raise SheetFormatError(message, [], None, [sheet_issue(message, fixable=True)])
 
 
 class SheetFormatError(ValueError):
     """The sheet is not the format the organizer chose."""
 
-    def __init__(self, message: str, missing: list[str], detected: str | None):
+    def __init__(
+        self, message: str, missing: list[str], detected: str | None, issues: list[dict] | None = None
+    ):
         super().__init__(message)
         self.missing = missing
         self.detected = detected
+        # Where each problem is, for the app to list: [{file, sheet, row,
+        # message, missing, found}]. file, sheet and row are None when the
+        # problem is not at one place (a file that is not there).
+        self.issues = issues or [sheet_issue(message, missing=missing)]
 
 
-def check_format(headers: list[str], fmt: str) -> None:
-    """Raise SheetFormatError when `headers` lack a column of format `fmt`."""
-    tpl = next(t for t in TEMPLATES if t["id"] == FORMATS[fmt])
+class SheetReadError(ValueError):
+    """A sheet file could not be read (corrupt, too large); names the file."""
+
+    def __init__(self, message: str, file: str | None):
+        super().__init__(message)
+        self.file = file
+
+
+def sheet_issue(
+    message: str,
+    *,
+    file: str | None = None,
+    sheet: str | None = None,
+    row: int | None = None,
+    missing: list[str] | None = None,
+    found: list[str] | None = None,
+    fixable: bool = False,
+) -> dict:
+    """
+    One rejection reason and where it is (row is 1-based, as in Excel).
+    fixable: the organizer added the wrong files (a file type, an extra or
+    missing file), which they can fix without us; the app then doesn't offer
+    to send the worksheet to the team. Anything else may be a platform export
+    we don't read yet.
+    """
+    return {
+        "message": message,
+        "file": file,
+        "sheet": sheet,
+        "row": row,
+        "missing": missing or [],
+        "found": [h for h in (found or []) if str(h).strip()],
+        "fixable": fixable,
+    }
+
+
+def _columns_wording(missing: list[str]) -> str:
+    return f"{', '.join(missing)} column{'s' if len(missing) > 1 else ''}"
+
+
+def check_format(headers: list[str], fmt: str, table: "Table | None" = None) -> None:
+    """Raise SheetFormatError when `headers` lack a column of format `fmt`.
+    With the table, the error says which file, sheet and row the headers are on."""
+    tpl = _template_for(fmt)
     present = {_norm_header(h) for h in headers}
     missing = [h for h in tpl["headers"] if _norm_header(h) not in present]
     if not missing:
         return
     other = match_template(headers)
     detected = next((k for k, v in FORMATS.items() if other and v == other["id"]), None)
-    message = f"This sheet is not the {tpl['name']}: it has no {', '.join(missing)} column{'s' if len(missing) > 1 else ''}."
+    message = f"This worksheet is not the {tpl['name']}: it has no {_columns_wording(missing)}."
     if detected:
         message += f" It looks like the {other['name']}; choose that format instead."
-    raise SheetFormatError(message, missing, detected)
+    issue = sheet_issue(
+        "These columns are missing:",
+        file=table.file_name or None if table else None,
+        sheet=table.sheet_name if table else None,
+        row=table.header_row if table else None,
+        missing=missing,
+        found=headers,
+    )
+    raise SheetFormatError(message, missing, detected, [issue])
+
+
+def _first_header_row(rows: list[list[str]]) -> tuple[int, list[str]] | tuple[None, None]:
+    """The first row (of the first 15) naming at least two columns, and its
+    1-based row number."""
+    return next(
+        ((i + 1, r) for i, r in enumerate(rows[:15]) if sum(1 for c in r if str(c).strip()) >= 2), (None, None)
+    )
+
+
+def check_tables(files: list[tuple[bytes, str]], fmt: str) -> None:
+    """
+    Check the columns of a format's other tables (its template's `tables`,
+    as sheets or CSV files), that every CSV file is one of the format's when
+    the template is `multi_file`, and that its `main_file` is there when only
+    CSV files were sent. File types and counts are check_files; the main
+    table's columns are check_format. Formats without `tables` or
+    `main_file` pass. Raises SheetFormatError with every problem found, not
+    only the first.
+    """
+    tpl = _template_for(fmt)
+    tables = tpl.get("tables", [])
+
+    def stem(name: str) -> str:
+        return _norm_header(os.path.splitext(os.path.basename(name))[0])
+
+    main_names = {stem(tpl.get("main_file", "")), _norm_header(tpl.get("main_sheet", ""))} - {""}
+    main_headers = {_norm_header(h) for h in tpl["headers"]}
+    csv_names = _csv_file_names(tpl)
+    all_csv = True
+    main_found = False
+    issues: list[dict] = []
+    unknown: list[str] = []
+    # Size and row limits count all the files together, as in read_tables.
+    budget = _Budget()
+    for data, filename in files:
+        is_csv = filename.lower().endswith(TEXT_EXTENSIONS)
+        all_csv = all_csv and is_csv
+        base = os.path.basename(filename)
+        for sheet_name, rows in read_sheet_file(data, filename, budget):
+            name = stem(filename) if is_csv else _norm_header(sheet_name)
+            row_no, header = _first_header_row(rows)
+            present = {_norm_header(h) for h in header or []}
+            if name in main_names or (present and main_headers <= present):
+                main_found = True
+                continue
+            # Recognized by its columns first, so a renamed file still counts.
+            if any(present and {_norm_header(h) for h in t["headers"]} <= present for t in tables):
+                continue
+            table = next(
+                (t for t in tables if name in {_norm_header(t["name"]), stem(t.get("file", ""))}), None
+            )
+            where = {"file": base, "sheet": None if is_csv else sheet_name}
+            if table:
+                missing = [h for h in table["headers"] if _norm_header(h) not in present]
+                issues.append(sheet_issue(
+                    f"The {table['name']} table is missing these columns:",
+                    **where, row=row_no, missing=missing, found=header,
+                ))
+            elif is_csv and tpl.get("multi_file"):
+                unknown.append(base)
+            # Any other sheet in a workbook is left alone.
+    if unknown:
+        # One line for every file we don't know, not the list of names per file.
+        one = len(unknown) == 1
+        issues.append(sheet_issue(
+            f"{', '.join(unknown)} {'is' if one else 'are'} not part of the {tpl['name']}. Remove "
+            f"{'it' if one else 'them'}. Its CSV files are {', '.join(csv_names)}.",
+            fixable=True,
+        ))
+    if all_csv and tpl.get("main_file") and not main_found:
+        issues.append(sheet_issue(f"Add {tpl['main_file']}. It's the one CSV file that's required.", fixable=True))
+    if issues:
+        message = issues[0]["message"]
+        if len(issues) > 1:
+            message += f" ({len(issues) - 1} more problem{'s' if len(issues) > 2 else ''})"
+        missing = [h for issue in issues for h in issue["missing"]]
+        raise SheetFormatError(message, missing, None, issues)
+
+
+def read_sheet_file(data: bytes, filename: str, budget: "_Budget | None" = None) -> list[tuple[str, list[list[str]]]]:
+    """_read_rows, with any read error naming the file it came from."""
+    try:
+        return _read_rows(data, filename, budget)
+    except SheetReadError:
+        raise
+    except ValueError as e:
+        raise SheetReadError(str(e), os.path.basename(filename)) from e
+    except Exception as e:
+        # openpyxl and xlrd raise their own errors for corrupt, encrypted or
+        # unsupported files.
+        raise SheetReadError(
+            "This file could not be opened. It may be damaged or password protected; save it again from "
+            "Excel (without a password) and retry.",
+            os.path.basename(filename),
+        ) from e
 
 
 def header_fingerprint(headers: list[str]) -> str:
@@ -274,6 +473,7 @@ class Table:
     header_row: int  # 1-based row number in the file
     headers: list[str]
     rows: list[tuple[int, list[str]]]  # (1-based row number, cells)
+    file_name: str = ""  # the uploaded file it was read from
 
 
 def _cell_text(value) -> str:
@@ -357,7 +557,16 @@ def _read_rows(data: bytes, filename: str, budget: _Budget | None = None) -> lis
     if ext in (".csv", ".tsv", ".txt"):
         # A long abstract can pass the csv module's 128 KB default cell limit.
         csv.field_size_limit(max(csv.field_size_limit(), 10 * 1024 * 1024))
-        text = data.decode("utf-8-sig", errors="replace")
+        # Excel's plain "CSV" on Windows saves Windows-1252, not UTF-8. Anything
+        # else that doesn't decode keeps replacement characters, and the
+        # worksheet is refused as garbled.
+        try:
+            text = data.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            try:
+                text = data.decode("cp1252")
+            except UnicodeDecodeError:
+                text = data.decode("utf-8-sig", errors="replace")
         if ext == ".tsv":
             delimiter = "\t"
         else:
@@ -399,7 +608,7 @@ def _read_rows(data: bytes, filename: str, budget: _Budget | None = None) -> lis
         finally:
             book.release_resources()
         return out
-    raise ValueError(f"Unsupported sheet type: {ext or filename}. Use .xlsx, .xls, .csv or .tsv.")
+    raise ValueError(f"Unsupported worksheet type: {ext or filename}. Use .xlsx, .xls, .csv or .tsv.")
 
 
 def _header_score(cells: list[str]) -> int:
@@ -508,7 +717,7 @@ def read_tables(files: list[tuple[bytes, str]]) -> tuple[Table, Table | None, di
     group_headings: set[str] = set()
     budget = _Budget()
     for data, filename in files:
-        for sheet_name, rows in _read_rows(data, filename, budget):
+        for sheet_name, rows in read_sheet_file(data, filename, budget):
             for i, cells in enumerate(rows[:15]):
                 topic = _topic_columns(cells)
                 if topic:
@@ -523,18 +732,21 @@ def read_tables(files: list[tuple[bytes, str]]) -> tuple[Table, Table | None, di
                 if is_author_table(cells):
                     if authors is None:
                         authors = _table_at(sheet_name, rows, i)
+                        authors.file_name = os.path.basename(filename)
                     break
                 score = _header_score(cells)
                 if best is None or score > best[0]:
-                    best = (score, sheet_name, i, rows)
+                    best = (score, sheet_name, i, rows, os.path.basename(filename))
     if best is None or best[0] == 0:
         raise ValueError("Could not find a header row. The first rows should name the columns.")
-    _, sheet_name, idx, rows = best
+    _, sheet_name, idx, rows, best_file = best
     topics: dict[str, list[str]] = {}
     for number, topic in per_poster:
         if topic.lower() not in group_headings:
             topics.setdefault(number, []).append(topic)
-    return _table_at(sheet_name, rows, idx), authors, topics
+    table = _table_at(sheet_name, rows, idx)
+    table.file_name = best_file
+    return table, authors, topics
 
 
 def read_table(data: bytes, filename: str) -> Table:
@@ -1058,7 +1270,14 @@ def parse_authors(cell: str) -> list[dict]:
     "Smith, John; Doe, Jane" (every author as "Family, Given", split by
     semicolons, lines or "and") is two authors, kept in that form.
     """
-    text = (cell or "").translate(_SUPERSCRIPTS).replace("*", "")
+    text = re.sub(r"[*†‡§¶]", "", (cell or "").translate(_SUPERSCRIPTS))
+    # Bracketed or caret marks ("Lee (1,2)", "Lee [2]", "Lee^1,2") read like
+    # trailing digits ("Lee 1,2"), not as part of the name.
+    text = re.sub(
+        r"\^|[(\[]\s*(\d{1,2}(?:\s*[,;]\s*\d{1,2})*)\s*[)\]]",
+        lambda m: f" {m.group(1).replace(';', ',')}" if m.group(1) else "",
+        text,
+    )
     inverted = _family_given_list(text)
     if inverted is not None:
         return inverted
@@ -1230,10 +1449,59 @@ def as_url(value: str) -> str:
 
 
 
-def _creator_rows(link: dict, authors_cell: str, affiliations_cell: str, warn) -> list[dict]:
+# Text read in the wrong encoding: the replacement character, UTF-8 read as
+# Windows-1252 ("Ã©" for é, "â€™" for ’) and stray control characters.
+_GARBLED = re.compile("\ufffd|[\u00c2\u00c3][\u0080-\u00bf]|\u00e2\u20ac|[\u0080-\u009f]")
+
+
+def garbled(text: str) -> str | None:
+    """The first garbled piece of text, or None when the text reads fine."""
+    m = _GARBLED.search(text or "")
+    return m.group(0) if m else None
+
+
+def _not_one_person(name: str) -> bool:
+    """
+    A parsed author that is not one person's name: no letters, an email or
+    link, digits inside the name, or more than five words (names run
+    together with only spaces between them). Particles like "van" or "de"
+    don't count toward the five.
+    """
+    if not re.search(r"[^\W\d_]", name):
+        return True
+    if re.search(r"@|https?://|www\.|\d", name):
+        return True
+    words = [w for w in name.replace(",", " ").split() if w.lower() not in _NAME_PARTICLES]
+    return len(words) > 5
+
+
+def _shorten(text: str, limit: int = 60) -> str:
+    text = re.sub(r"\s+", " ", text or "").strip()
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+
+# Value problems listed when a worksheet is refused; the rest are counted.
+MAX_VALUE_ISSUES = 20
+
+
+def _creator_rows(link: dict, authors_cell: str, affiliations_cell: str, warn, problem=None) -> list[dict]:
+    """
+    One creators row per author. problem(message) reports a value we can't
+    use (an author we can't split out, an affiliation number not in the
+    list); the worksheet is refused for those.
+    """
+    problem = problem or (lambda message: None)
     label = link["file_name"] or link["row_key"]
     authors = parse_authors(authors_cell)
     numbered, plain = parse_affiliations(affiliations_cell)
+    if not authors:
+        problem(f'No author names in "{_shorten(authors_cell)}".')
+    for a in authors:
+        if _not_one_person(a["name"]):
+            problem(
+                f'We couldn\'t tell these authors apart ("{_shorten(a["name"])}"). '
+                "Separate them with commas or semicolons."
+            )
     rows = []
     unassigned_numbered = False
     for a in authors:
@@ -1244,7 +1512,12 @@ def _creator_rows(link: dict, authors_cell: str, affiliations_cell: str, warn) -
             names = [numbered[n] for n in a["numbers"] if n in numbered]
             missing = [n for n in a["numbers"] if n not in numbered]
             if missing:
-                warn("affiliation_number_missing", f'{label}: {a["name"]} points to affiliation {missing}, which is not in the list.')
+                shown = ", ".join(str(n) for n in missing)
+                problem(
+                    f'Affiliation {shown} for {a["name"]} isn\'t in the affiliations list.'
+                    if len(missing) == 1
+                    else f'Affiliations {shown} for {a["name"]} aren\'t in the affiliations list.'
+                )
         elif numbered and not a["numbers"] and len(numbered) == 1:
             names = list(numbered.values())
         elif numbered and not a["numbers"]:
@@ -1370,9 +1643,11 @@ def map_sheet(
     if expected_format is not None and expected_format not in FORMATS:
         raise ValueError(f"Unknown sheet format {expected_format!r}; expected one of {', '.join(FORMATS)}.")
     check_files([filename] + [n for _, n in (extra_files or [])], expected_format)
+    if expected_format:
+        check_tables([(data, filename)] + list(extra_files or []), expected_format)
     table, author_table, topics_by_number = read_tables([(data, filename)] + list(extra_files or []))
     if expected_format:
-        check_format(table.headers, expected_format)
+        check_format(table.headers, expected_format, table)
     columns, tpl, notes = map_columns(table, overrides)
     for n in notes:
         warn("mapping_note", n)
@@ -1426,6 +1701,24 @@ def map_sheet(
     if any(skipped.values()):
         parts = [f"{v} {reasons[k]}" for k, v in skipped.items() if v]
         warn("rows_skipped", "Skipped rows that are not accepted posters: " + ", ".join(parts) + ".", "info")
+
+    # A sheet with no poster rows left would fill nothing: refuse it.
+    if not kept:
+        where = {
+            "file": table.file_name or None,
+            "sheet": None if (table.file_name or "").lower().endswith(TEXT_EXTENSIONS) else table.sheet_name,
+        }
+        if not data_rows:
+            message = "There are no rows below the header."
+            issue = message
+        else:
+            parts = [f"{v} {reasons[k]}" for k, v in skipped.items() if v]
+            message = "The worksheet has no accepted posters: every row is skipped (" + ", ".join(parts) + ")."
+            issue = (
+                "No row is an accepted poster (" + ", ".join(parts) + "). "
+                "Mark the accepted posters, or export again after decisions are made."
+            )
+        raise SheetFormatError(message, [], None, [sheet_issue(issue, **where)])
 
     # A poster number two rows share (positions that restart per track) names
     # neither row for sure: no file, authors table or topic joins by it.
@@ -1528,8 +1821,41 @@ def map_sheet(
     hints: dict[str, dict] = {}
     used: dict[str, int] = {}
 
+    # Values we can't use (no title, authors we can't split, an affiliation
+    # number not in the list, garbled text) refuse the worksheet, each listed
+    # with its row so the organizer can fix the file.
+    where = {
+        "file": table.file_name or None,
+        "sheet": None if (table.file_name or "").lower().endswith(TEXT_EXTENSIONS) else table.sheet_name,
+    }
+    value_issues: list[dict] = []
+    checked_fields = ("title", "authors", "affiliations", "abstract", "keywords", "track")
+
     for i, ((row_no, cells, form), title) in enumerate(zip(kept, titles)):
         row_key = f"row-{row_no}"
+
+        def problem(message: str, row_no: int = row_no) -> None:
+            value_issues.append(sheet_issue(message, row=row_no, **where))
+
+        # A row with poster details but no title. A row with only a number or
+        # file name is template filler, or left for extraction to fill.
+        if by_field.get("title") and not title and any(
+            one(fld, cells) for fld in ("authors", "affiliations", "abstract", "keywords")
+        ):
+            problem("No title. Add one, or remove the row.")
+        bad = [
+            (c.header, piece)
+            for fld in checked_fields
+            for c in by_field.get(fld, [])
+            if (piece := garbled(cells[c.index]))
+        ]
+        if bad:
+            columns_shown = ", ".join(f'"{h}"' for h, _ in bad)
+            problem(
+                f'Broken characters ("{bad[0][1]}") in {columns_shown}. '
+                "Save the file as CSV UTF-8."
+            )
+
         file_name = links.get(i, "")
         if file_col is not None and not file_name:
             unmatched_rows.append({"row": row_no, "value": file_cells.get(i, ""), "title": title})
@@ -1554,6 +1880,12 @@ def map_sheet(
         names = [f'{p["given"]} {p["family"]}'.strip() for p in table_people] or [
             a["name"] for a in parse_authors(one("authors", cells))
         ]
+        if table_people:
+            broken = next((piece for p in table_people for v in p.values() if isinstance(v, str) and (piece := garbled(v))), None)
+            if broken:
+                problem(
+                    f'Broken characters ("{broken}") in the authors table. Save the file as CSV UTF-8.'
+                )
         if file_name:
             # Checked against the extracted title after extraction, however it paired.
             pairs.append({"row_key": row_key, "row": row_no, "file_name": file_name, "method": link_method[i],
@@ -1596,7 +1928,7 @@ def map_sheet(
         if table_people:
             sheets[SHEET_CREATORS] += _creator_rows_from_table(link, table_people)
         elif one("authors", cells):
-            sheets[SHEET_CREATORS] += _creator_rows(link, one("authors", cells), one("affiliations", cells), warn)
+            sheets[SHEET_CREATORS] += _creator_rows(link, one("authors", cells), one("affiliations", cells), warn, problem)
         elif one("affiliations", cells):
             warn("affiliations_without_authors", f"{file_name or row_key}: affiliations given but no authors; extraction will fill authors.")
 
@@ -1623,6 +1955,20 @@ def map_sheet(
             )
         if form.get("project_license"):
             hints.setdefault(row_key, {})["project_license"] = form["project_license"]
+
+    if value_issues:
+        rows_affected = len({issue["row"] for issue in value_issues})
+        shown = value_issues[:MAX_VALUE_ISSUES]
+        if len(value_issues) > MAX_VALUE_ISSUES:
+            more = len(value_issues) - MAX_VALUE_ISSUES
+            shown.append(sheet_issue(f"{more} more problem{'s' if more != 1 else ''} like these.", **where))
+        raise SheetFormatError(
+            f"{rows_affected} row{'s' if rows_affected != 1 else ''} in the worksheet "
+            f"{'have' if rows_affected != 1 else 'has'} values we can't use.",
+            [],
+            None,
+            shown,
+        )
 
     unverified = [kept[i][0] for i, m in link_method.items() if m == "column_unverified"]
     if unverified:
