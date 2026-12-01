@@ -11,7 +11,8 @@ Anything the organizer's sheet gives is the source of truth and overrides what w
 In the grid (posters.science app):
 
 - Title, abstract, keywords, language: a filled sheet cell replaces the extracted value.
-- Creators: when the sheet gives the author list for a poster, it replaces the extracted list. An empty cell on a sheet person (ORCID, affiliation, ROR) is filled from extraction when exactly one extracted person has the same family name and first initial.
+- Tracks and topics (`keywords_added`) are added to the poster's keywords, whether those come from the sheet or from extraction.
+- Creators: when the sheet gives the author list for a poster, it replaces the extracted list. An empty cell on a sheet person (ORCID, affiliation, ROR) is filled from extraction when exactly one extracted person has the same family name and first initial, or the same full name split differently (`Wendy Jansen | Holleboom` and `Wendy | Jansen Holleboom`). Sheet people still without an ORCID go through `POST /orcid/lookup`.
 - Related resources: when the sheet gives links for a poster, they replace the extracted links.
 - A poster no sheet row reaches keeps its extracted metadata only.
 
@@ -37,7 +38,7 @@ In the grid (posters.science app):
   "authors_table": null,
   "file_column": {"column": "File name", "method": "column", "methods": {"column": 46, "column_fuzzy": 1, "number": 1}, "matched_rows": 48, "rows": 50},
   "sheets": {
-    "About the Poster": [{"row_key": "row-13", "file_name": "12_smith.pdf", "title": "...", "keywords": "Human Health"}],
+    "About the Poster": [{"row_key": "row-13", "file_name": "12_smith.pdf", "title": "...", "keywords_added": "Human Health"}],
     "Creators": [{"row_key": "row-13", "file_name": "12_smith.pdf", "given_name": "Jane", "family_name": "Do", "name_type": "Personal", "contributor_affiliation_1_name": "..."}],
     "Additional information": [{"row_key": "row-13", "file_name": "12_smith.pdf", "submission_abstract": "..."}],
     "Related resources": [{"row_key": "row-13", "file_name": "12_smith.pdf", "related_identifier": "https://...", "related_identifier_type": "URL", "relation_type": "References"}]
@@ -136,6 +137,14 @@ On 2,000 synthetic titles with OCR slips in 15 percent of words, shuffled word o
 }
 ```
 
+## POST /orcid/lookup
+
+ORCID iDs for the people a sheet names. Extraction looks up ORCIDs for the authors it reads from a poster; when a sheet replaces those authors, the app sends the sheet's people here.
+
+JSON body: `people`, `[{given_name, family_name, affiliations: [names]}]`, at most 200. Returns `{"orcids": [url or ""]}`, one per person in order.
+
+It runs poster2json's lookup with the same rules as extraction: an affiliation is required, ORCID must return exactly one person, and that person's names must equal the query (case and accents aside). Each affiliation is also searched under ROR's name for it. A person repeated with the same names and affiliations is looked up once. Without `ORCID_CLIENT_ID` and `ORCID_CLIENT_SECRET` the public API allows 2 requests a second, so 200 people can take a couple of minutes.
+
 ## EasyChair
 
 Built from the column headings of a real BOSC 2026 basic submission download and the BOSC submission form.
@@ -144,8 +153,8 @@ Built from the column headings of a real BOSC 2026 basic submission download and
 - With an Authors table, authors come from it in row order: first and last name, affiliation, and an ORCID when Web page is an orcid.org link. Email, country and the corresponding flag are not stored. Without it, the one-string Authors column (`A, B and C`) is split.
 - Any sheet can bring an authors table the same way, not only EasyChair: a sheet or file with no title column, a column naming the poster (a submission, paper or poster number or id, or a file name) and a person's name (first and last name, or one name column). Affiliation or institution, and an ORCID column (a bare iD or an orcid.org link), are read when present.
 - Rows are skipped when Deleted says yes (yes, TRUE, 1, a date; empty, no, FALSE and 0 keep the row, since Excel stores the column as true or false), when Decision does not say accept (`not accepted`, `unaccepted`, reject, declined, withdrawn and cancelled count as not accepted; only once at least one row is accepted), or when the Submission Type form field is TALK ONLY.
-- Keywords are one per line (a keyword may contain commas). Track name goes into keywords.
-- Topics (`submission_topic.csv`, or a sheet with submission number and topic) are the conference's own categories, so they go into keywords too, after the submission's keywords and without repeats. Topics that `topics.csv` marks as group headings (`header?` = yes) are left out.
+- Keywords are one per line (a keyword may contain commas). Track name is added to the keywords (`keywords_added`).
+- Topics (`submission_topic.csv`, or a sheet with submission number and topic) are the conference's own categories, so they are added to the keywords too (`keywords_added`), without repeating a keyword the submission already has. Topics that `topics.csv` marks as group headings (`header?` = yes) are left out.
 - Form fields (`(name) value` lines): a previously published abstract's DOI becomes a related resource (IsDerivedFrom), and a source code link a related resource (URL, IsSupplementedBy). The license question is the license of the work the poster presents, so it comes back as a hint in `hints`, never as the poster's license. All other questions, including fees, diversity, income level, conflicts of interest and comments for the chairs, are dropped as the file is read. The confirm screen shows the question names only, never the answers.
 - Poster files: EasyChair's Download submissions zip names files by submission number, which tier 3 links. At ISMB and BOSC the poster PDFs come from ISMB's poster platform instead, whose file names carry ISMB's own number (`ISMB20262153PatelPoster.pdf`), not documented as the EasyChair one. Those numbers are only suggestions, so the rows are placed by title.
 
@@ -157,8 +166,9 @@ Built from the column headings of a real BOSC 2026 basic submission download and
 - Authors in one cell are split on commas, semicolons, `and` and new lines. When every author is written `Family, Given` and they are separated by semicolons (`Smith, John; Doe, Jane`, the citation form), each semicolon part is one author. Trailing digits or superscripts are affiliation numbers (`John Do1`, `Ann Lee1,2`, `Bo Chen` with superscript 3). Run-together marks like `12` read as 1 and 2 when 12 is not in the affiliation list.
 - Affiliations as a numbered list (`1 Dept A` on each line, `1. A; 2. B`, or inline superscripts with no separator such as superscript 1 `Dept A` superscript 2 `Dept B`) are attached by number. A single unnumbered affiliation goes to every author. Several unnumbered ones go to every author with a warning.
 - Names split as given and family name, keeping particles (`van der Berg`) with the family name. `Family, Given` is also read.
-- Track goes into keywords. Website becomes a related resource (URL, References). An existing DOI is the poster's own DOI and comes back in `hints` (the poster keeps it, no new DOI).
+- Track is added to the keywords (`keywords_added`); Curious has no keywords column. Website becomes a related resource (URL, References). An existing DOI is the poster's own DOI and comes back in `hints` (the poster keeps it, no new DOI).
 - Contact name and email, poster number, social links and comments are read and reported as not stored: the poster record has no place for them.
+- An abstract over 10,000 characters (four times ARVO's 2,500 for title, body and captions) is kept whole, with an `abstract_too_long` warning naming the row. The app will not publish a submission abstract over that length.
 
 ## Configuration
 
