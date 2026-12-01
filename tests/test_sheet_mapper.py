@@ -74,7 +74,9 @@ def test_curious_with_file_column_maps_to_grid_rows():
     about = {r["file_name"]: r for r in result["sheets"]["About the Poster"]}
     assert about["1_jane.pdf"]["title"] == "Poster Title 1"  # position prefix removed
     assert about["2_john.pdf"]["title"] == "Making AI efficient"
-    assert about["1_jane.pdf"]["keywords"] == "Human Health"  # track kept as a keyword
+    # The track is added to the poster's keywords, not put in place of them.
+    assert about["1_jane.pdf"]["keywords_added"] == "Human Health"
+    assert "keywords" not in about["1_jane.pdf"]
 
     creators = [r for r in result["sheets"]["Creators"] if r["file_name"] == "2_john.pdf"]
     assert [(c["given_name"], c["family_name"]) for c in creators] == [("John", "Do"), ("Ann", "Lee"), ("Bo", "Chen")]

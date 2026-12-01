@@ -50,7 +50,8 @@ def test_basic_download_is_a_known_template():
 
     about = {r["file_name"]: r for r in result["sheets"]["About the Poster"]}
     assert set(about) == {"bosc2026_submission_17.pdf", "21_ito.pdf"}
-    assert about["bosc2026_submission_17.pdf"]["keywords"] == "workflows; AI in Law, Justice; reproducibility; BOSC"
+    assert about["bosc2026_submission_17.pdf"]["keywords"] == "workflows; AI in Law, Justice; reproducibility"
+    assert about["bosc2026_submission_17.pdf"]["keywords_added"] == "BOSC"  # the track
 
     creators = [r for r in result["sheets"]["Creators"] if r["file_name"] == "bosc2026_submission_17.pdf"]
     assert [(c["given_name"], c["family_name"]) for c in creators] == [
@@ -141,7 +142,7 @@ def test_form_field_samples_show_questions_only():
     assert form["samples"] == ["comments, diversity, doi, fee reason, license, source, submission type (answers not shown)"]
 
 
-def test_topics_become_keywords_and_group_headings_are_dropped():
+def test_topics_are_added_to_keywords_and_group_headings_are_dropped():
     sub = (b"#,title,authors,submitted,last updated,form fields,keywords,decision,notified,reviews sent,abstract,deleted?\n"
            b'7,Ocean sensors,Jane Do,,,,"buoys\nsensors",accept,yes,no,x,no\n')
     st = b"submission #,topic\n7,Marine Science\n7,Fairness\n7,sensors\n"
@@ -149,7 +150,8 @@ def test_topics_become_keywords_and_group_headings_are_dropped():
     res = sm.map_sheet(sub, "submission.csv", ["7.pdf"],
                        extra_files=[(st, "submission_topic.csv"), (tl, "topics.csv")])
     about = res["sheets"]["About the Poster"][0]
-    assert about["keywords"] == "buoys; sensors; Marine Science"
+    assert about["keywords"] == "buoys; sensors"
+    assert about["keywords_added"] == "Marine Science"  # "sensors" is already a keyword
 
 
 def test_track_number_column_never_links_files():
