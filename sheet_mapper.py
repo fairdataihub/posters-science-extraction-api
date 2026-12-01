@@ -493,6 +493,8 @@ MAX_ROWS = 20_000
 # Several files are read as one workbook, so the limits also hold for all of
 # them together, not only for each one.
 MAX_TOTAL_ROWS = 100_000
+# Four times ARVO's 2,500 characters (title, body and captions together).
+MAX_ABSTRACT_CHARS = 10_000
 MAX_XLS_CELLS = 2_000_000
 
 
@@ -1358,6 +1360,12 @@ def parse_affiliations(cell: str) -> tuple[dict[int, str], list[str]]:
     return {}, [ln for ln in lines if ln]
 
 
+def _unique(values: list[str]) -> list[str]:
+    """First of each value, ignoring case."""
+    seen: set[str] = set()
+    return [v for v in values if not (v.lower() in seen or seen.add(v.lower()))]
+
+
 def split_keywords(cell: str) -> list[str]:
     """
     One keyword per line when the cell has line breaks (EasyChair: keywords may
@@ -1899,29 +1907,34 @@ def map_sheet(
         keywords = []
         for c in by_field.get("keywords", []):
             keywords += split_keywords(clean(cells[c.index]))
-        for c in by_field.get("track", []):
-            if clean(cells[c.index]):
-                keywords.append(clean(cells[c.index]))
-        # EasyChair topics (submission_topic.csv) are the conference's own
-        # categories, so they are keywords too.
+        # A track or an EasyChair topic is the conference's category for the
+        # poster. It is added to the poster's keywords, whether those come from
+        # the sheet or from extraction, instead of replacing them.
+        categories = [clean(cells[c.index]) for c in by_field.get("track", []) if clean(cells[c.index])]
         topic_key = join_number or (file_key(file_name).lstrip("0") if file_name else "")
         if topic_key in repeated_numbers:
             topic_key = ""
-        keywords += topics_by_number.get(topic_key, [])
-        seen: set[str] = set()
-        keywords = [k for k in keywords if not (k.lower() in seen or seen.add(k.lower()))]
+        categories += topics_by_number.get(topic_key, [])
+        keywords = _unique(keywords)
+        categories = [k for k in _unique(categories) if k.lower() not in {x.lower() for x in keywords}]
 
         about = dict(link)
         if title:
             about["title"] = title
         if keywords:
             about["keywords"] = "; ".join(keywords)
+        if categories:
+            about["keywords_added"] = "; ".join(categories)
         sheets[SHEET_ABOUT].append(about)
 
         extra = dict(link)
         for fld, key in (("abstract", "submission_abstract"), ("language", "language"), ("domain", "domain")):
             if one(fld, cells):
                 extra[key] = one(fld, cells)
+        if len(extra.get("submission_abstract", "")) > MAX_ABSTRACT_CHARS:
+            warn("abstract_too_long",
+                 f"Row {row_no}: the abstract is {len(extra['submission_abstract']):,} characters; "
+                 f"the limit is {MAX_ABSTRACT_CHARS:,}. Shorten it in the grid before submitting.")
         if len(extra) > 2:
             sheets[SHEET_ADDITIONAL].append(extra)
 
