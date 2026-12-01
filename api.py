@@ -21,6 +21,7 @@ from flask_cors import CORS
 
 from poster2json.extract import log, load_json_model
 from feature_flags import features_for_environment
+from orcid_lookup import MAX_PEOPLE as MAX_ORCID_PEOPLE, lookup_orcids
 from poster_matcher import match_rows_to_posters
 from sheet_mapper import FORMATS, MAX_ROWS, MAX_SHEET_FILES, SheetFormatError, SheetReadError, map_sheet, sheet_issue
 from job_worker import (
@@ -299,6 +300,37 @@ def sheets_match():
         print(f"[status] api: sheet match error: {e}")
         return jsonify({"error": "Could not match these rows"}), 422
     return jsonify(result), 200
+
+
+@app.route("/orcid/lookup", methods=["POST"])
+def orcid_lookup_route():
+    """
+    ORCID iDs for people a sheet names, with the lookup extraction uses for
+    the authors it reads.
+
+    JSON body:
+        people  [{given_name, family_name, affiliations: [names]}], at most 200
+
+    Returns {"orcids": [url or ""]}, one per person in order. People without
+    an affiliation are not looked up. Stateless; calls the ORCID and ROR APIs.
+    """
+    print("[status] api: POST /orcid/lookup")
+    if (request.content_length or 0) > 2 * 1024 * 1024:
+        return jsonify({"error": "request is too large"}), 413
+    body = request.get_json(silent=True)
+    people = body.get("people") if isinstance(body, dict) else None
+    if not isinstance(people, list) or not all(isinstance(p, dict) for p in people):
+        return jsonify({"error": "people must be an array of objects"}), 400
+    if len(people) > MAX_ORCID_PEOPLE:
+        return jsonify({"error": f"at most {MAX_ORCID_PEOPLE} people per request"}), 413
+    if not all(isinstance(p.get("affiliations", []), list) for p in people):
+        return jsonify({"error": "affiliations must be an array of names"}), 400
+    try:
+        orcids = lookup_orcids(people)
+    except Exception as e:
+        print(f"[status] api: ORCID lookup error: {e}")
+        return jsonify({"error": "Could not look up ORCID iDs"}), 502
+    return jsonify({"orcids": orcids}), 200
 
 
 @app.route("/jobs/check", methods=["POST"])
