@@ -21,6 +21,23 @@ def test_strings_lose_nul_and_lone_surrogates():
     assert jw.strip_unstorable_text("ok \U0001F600 é") == "ok \U0001F600 é"
 
 
+def test_surrogate_pairs_become_the_character():
+    # An emoji written as a UTF-16 pair is kept as the one character.
+    assert jw.strip_unstorable_text("hi 😀!") == "hi \U0001F600!"
+    # A lone half on either side is still dropped.
+    assert jw.strip_unstorable_text("\udc00😀\ud83d") == "\U0001F600"
+
+
+def test_colliding_keys_keep_the_clean_one():
+    out = jw.strip_unstorable_text({"title\x00": "dirty", "title": "clean"})
+    assert out == {"title": "clean"}
+    out = jw.strip_unstorable_text({"title": "clean", "ti\x00tle": "dirty"})
+    assert out == {"title": "clean"}
+    # Two dirty keys that clean to the same name: the first one stays.
+    out = jw.strip_unstorable_text({"a\x00": 1, "\x00a": 2})
+    assert out == {"a": 1}
+
+
 def test_nested_values_are_cleaned_and_others_kept():
     data = {
         "title\x00": "T\x00itle",

@@ -829,19 +829,47 @@ def complete_thumbnail_only_job(
 # NUL and unpaired surrogates: Postgres text and jsonb refuse both
 # ("\u0000 cannot be converted to text"), and one in any field fails the
 # whole poster.
+_SURROGATE_PAIR = re.compile("[\ud800-\udbff][\udc00-\udfff]")
 _UNSTORABLE_CHARS = re.compile("[\x00\ud800-\udfff]")
+
+
+def _join_surrogate_pair(match) -> str:
+    high, low = match.group()
+    return chr(0x10000 + ((ord(high) - 0xD800) << 10) + (ord(low) - 0xDC00))
+
+
+def _clean_text(text: str) -> str:
+    # A high and low surrogate in a row are one character written as UTF-16
+    # (an emoji, say): join them. Only what is left over is dropped.
+    text = _SURROGATE_PAIR.sub(_join_surrogate_pair, text)
+    return _UNSTORABLE_CHARS.sub("", text)
 
 
 def strip_unstorable_text(value):
     """Return value with NUL and unpaired surrogates removed from every string,
-    at any depth of dicts and lists (keys included). Other values are kept."""
+    at any depth of dicts and lists (keys included). Surrogate pairs become the
+    character they encode. Other values are kept.
+
+    When a cleaned key equals another key in the same dict, the key that was
+    already clean keeps its value and the other is dropped with a log line,
+    rather than one silently overwriting the other."""
     if isinstance(value, str):
-        return _UNSTORABLE_CHARS.sub("", value)
+        return _clean_text(value)
     if isinstance(value, dict):
-        return {
-            strip_unstorable_text(k): strip_unstorable_text(v)
-            for k, v in value.items()
-        }
+        out = {}
+        dirty = []
+        for k, v in value.items():
+            clean_key = _clean_text(k) if isinstance(k, str) else k
+            if clean_key == k:
+                out[k] = strip_unstorable_text(v)
+            else:
+                dirty.append((k, clean_key, v))
+        for k, clean_key, v in dirty:
+            if clean_key in out:
+                log(f"strip_unstorable_text: dropped key {k!r}, it collides with {clean_key!r}")
+                continue
+            out[clean_key] = strip_unstorable_text(v)
+        return out
     if isinstance(value, (list, tuple)):
         return [strip_unstorable_text(v) for v in value]
     return value
