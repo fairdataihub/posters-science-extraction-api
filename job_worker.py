@@ -826,6 +826,27 @@ def complete_thumbnail_only_job(
     )
 
 
+# NUL and unpaired surrogates: Postgres text and jsonb refuse both
+# ("\u0000 cannot be converted to text"), and one in any field fails the
+# whole poster.
+_UNSTORABLE_CHARS = re.compile("[\x00\ud800-\udfff]")
+
+
+def strip_unstorable_text(value):
+    """Return value with NUL and unpaired surrogates removed from every string,
+    at any depth of dicts and lists (keys included). Other values are kept."""
+    if isinstance(value, str):
+        return _UNSTORABLE_CHARS.sub("", value)
+    if isinstance(value, dict):
+        return {
+            strip_unstorable_text(k): strip_unstorable_text(v)
+            for k, v in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [strip_unstorable_text(v) for v in value]
+    return value
+
+
 def save_poster_metadata(conn, poster_id: int, extraction: dict) -> None:
     """
     Upsert PosterMetadata for the given poster from validated extraction result.
@@ -833,6 +854,7 @@ def save_poster_metadata(conn, poster_id: int, extraction: dict) -> None:
     Also updates Poster.title and Poster.description from extraction.
     """
     print(f"[status] save_poster_metadata: poster_id={poster_id}")
+    extraction = strip_unstorable_text(extraction)
     row = _extraction_to_metadata_row(extraction)
     row["posterId"] = poster_id
 
