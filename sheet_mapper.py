@@ -285,11 +285,18 @@ class SheetFormatError(ValueError):
     """The sheet is not the format the organizer chose."""
 
     def __init__(
-        self, message: str, missing: list[str], detected: str | None, issues: list[dict] | None = None
+        self,
+        message: str,
+        missing: list[str],
+        detected: str | None,
+        issues: list[dict] | None = None,
+        skipped_rows: list[dict] | None = None,
     ):
         super().__init__(message)
         self.missing = missing
         self.detected = detected
+        # The rows skipped before every row was gone (see map_sheet's skipped_rows).
+        self.skipped_rows = skipped_rows or []
         # Where each problem is, for the app to list: [{file, sheet, row,
         # message, missing, found}]. file, sheet and row are None when the
         # problem is not at one place (a file that is not there).
@@ -1683,6 +1690,11 @@ def map_sheet(
         cols = by_field.get(fld) or []
         return clean(cells[cols[0].index]) if cols else ""
 
+    def raw(fld: str, cells: list[str]) -> str:
+        """The cell as written, placeholders like "no" or "x" included."""
+        cols = by_field.get(fld) or []
+        return cells[cols[0].index].strip() if cols else ""
+
     # Skip rows that are empty apart from a numbering column (template filler).
     id_cols = {c.index for c in by_field.get("poster_number", [])}
     data_rows = [(n, cells) for n, cells in table.rows if any(clean(v) for i, v in enumerate(cells) if i not in id_cols)]
@@ -1700,7 +1712,7 @@ def map_sheet(
                 "number": one("poster_number", cells) or None,
                 "title": one("title", cells)[:200] or None,
                 "reason": reason,
-                "detail": detail or None,
+                "detail": detail[:200] or None,
             })
 
     has_decision = bool(by_field.get("decision"))
@@ -1711,12 +1723,12 @@ def map_sheet(
     for n, cells in data_rows:
         deleted_cols = by_field.get("deleted") or []
         if deleted_cols and _flag_set(cells[deleted_cols[0].index]):
-            skip("deleted", n, cells, clean(cells[deleted_cols[0].index]))
+            skip("deleted", n, cells, cells[deleted_cols[0].index].strip())
             continue
         if has_decision and (
             not _accepted(one("decision", cells)) if any_accepted else _rejected(one("decision", cells))
         ):
-            skip("not_accepted", n, cells, one("decision", cells))
+            skip("not_accepted", n, cells, raw("decision", cells))
             continue
         form = read_form_fields(one("form_fields", cells)) if by_field.get("form_fields") else {}
         if form.get("submission_type", "").startswith("TALK ONLY"):
@@ -1744,7 +1756,9 @@ def map_sheet(
                 "No row is an accepted poster (" + ", ".join(parts) + "). "
                 "Mark the accepted posters, or export again after decisions are made."
             )
-        raise SheetFormatError(message, [], None, [sheet_issue(issue, **where)])
+        raise SheetFormatError(
+            message, [], None, [sheet_issue(issue, **where)], skipped_rows=skipped_rows
+        )
 
     # A poster number two rows share (positions that restart per track) names
     # neither row for sure: no file, authors table or topic joins by it.
