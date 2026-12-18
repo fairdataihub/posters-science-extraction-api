@@ -285,11 +285,18 @@ class SheetFormatError(ValueError):
     """The sheet is not the format the organizer chose."""
 
     def __init__(
-        self, message: str, missing: list[str], detected: str | None, issues: list[dict] | None = None
+        self,
+        message: str,
+        missing: list[str],
+        detected: str | None,
+        issues: list[dict] | None = None,
+        skipped_rows: list[dict] | None = None,
     ):
         super().__init__(message)
         self.missing = missing
         self.detected = detected
+        # The rows skipped before every row was gone (see map_sheet's skipped_rows).
+        self.skipped_rows = skipped_rows or []
         # Where each problem is, for the app to list: [{file, sheet, row,
         # message, missing, found}]. file, sheet and row are None when the
         # problem is not at one place (a file that is not there).
@@ -1609,6 +1616,10 @@ def _creator_rows_from_table(link: dict, people: list[dict]) -> list[dict]:
 FALSE_VALUES = {"", "no", "n", "false", "0", "none", "-", "--", "n/a", "na", "null", "nil"}
 
 
+# Skipped rows listed by row in the response; the counts cover every row.
+SKIPPED_ROWS_LISTED = 200
+
+
 def _flag_set(value: str) -> bool:
     """A Deleted or Withdrawn cell that says yes (yes, TRUE, 1, a date, "withdrawn")."""
     return (value or "").strip().lower() not in FALSE_VALUES
@@ -1679,12 +1690,31 @@ def map_sheet(
         cols = by_field.get(fld) or []
         return clean(cells[cols[0].index]) if cols else ""
 
+    def raw(fld: str, cells: list[str]) -> str:
+        """The cell as written, placeholders like "no" or "x" included."""
+        cols = by_field.get(fld) or []
+        return cells[cols[0].index].strip() if cols else ""
+
     # Skip rows that are empty apart from a numbering column (template filler).
     id_cols = {c.index for c in by_field.get("poster_number", [])}
     data_rows = [(n, cells) for n, cells in table.rows if any(clean(v) for i, v in enumerate(cells) if i not in id_cols)]
 
     # Rows that are not posters: deleted, not accepted, talk only.
     skipped = {"deleted": 0, "not_accepted": 0, "talk_only": 0}
+    # Which rows, so the organizer can check them (capped for huge sheets).
+    skipped_rows: list[dict] = []
+
+    def skip(reason: str, n: int, cells: list[str], detail: str) -> None:
+        skipped[reason] += 1
+        if len(skipped_rows) < SKIPPED_ROWS_LISTED:
+            skipped_rows.append({
+                "row": n,
+                "number": one("poster_number", cells) or None,
+                "title": one("title", cells)[:200] or None,
+                "reason": reason,
+                "detail": detail[:200] or None,
+            })
+
     has_decision = bool(by_field.get("decision"))
     any_accepted = has_decision and any(_accepted(one("decision", cells)) for _, cells in data_rows)
     if has_decision and not any_accepted:
@@ -1693,16 +1723,16 @@ def map_sheet(
     for n, cells in data_rows:
         deleted_cols = by_field.get("deleted") or []
         if deleted_cols and _flag_set(cells[deleted_cols[0].index]):
-            skipped["deleted"] += 1
+            skip("deleted", n, cells, cells[deleted_cols[0].index].strip())
             continue
         if has_decision and (
             not _accepted(one("decision", cells)) if any_accepted else _rejected(one("decision", cells))
         ):
-            skipped["not_accepted"] += 1
+            skip("not_accepted", n, cells, raw("decision", cells))
             continue
         form = read_form_fields(one("form_fields", cells)) if by_field.get("form_fields") else {}
         if form.get("submission_type", "").startswith("TALK ONLY"):
-            skipped["talk_only"] += 1
+            skip("talk_only", n, cells, form.get("submission_type", ""))
             continue
         kept.append((n, cells, form))
     reasons = {"deleted": "deleted", "not_accepted": "not accepted", "talk_only": "talk only"}
@@ -1726,7 +1756,9 @@ def map_sheet(
                 "No row is an accepted poster (" + ", ".join(parts) + "). "
                 "Mark the accepted posters, or export again after decisions are made."
             )
-        raise SheetFormatError(message, [], None, [sheet_issue(issue, **where)])
+        raise SheetFormatError(
+            message, [], None, [sheet_issue(issue, **where)], skipped_rows=skipped_rows
+        )
 
     # A poster number two rows share (positions that restart per track) names
     # neither row for sure: no file, authors table or topic joins by it.
@@ -2094,6 +2126,7 @@ def map_sheet(
         "pairs": pairs,
         "hints": hints,
         "skipped": skipped,
+        "skipped_rows": skipped_rows,
         "warnings": warnings,
         "needs_confirmation": (not known)
         or bool(unmatched_rows)

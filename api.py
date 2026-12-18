@@ -251,7 +251,8 @@ def sheets_map():
                            expected_format=sheet_format)
     except SheetFormatError as e:
         return jsonify({"error": str(e), "code": "format_mismatch", "format": sheet_format,
-                        "missing_columns": e.missing, "detected_format": e.detected, "issues": e.issues}), 422
+                        "missing_columns": e.missing, "detected_format": e.detected, "issues": e.issues,
+                        "skipped_rows": e.skipped_rows}), 422
     except SheetReadError as e:
         return jsonify({"error": str(e), "code": "unreadable",
                         "issues": [sheet_issue(str(e), file=e.file)]}), 422
